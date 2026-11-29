@@ -17,6 +17,7 @@ use clap::Parser;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
+use audio::Equalizer;
 use cache::Cache;
 use config::{Cli, Command, LastfmLoginArgs, OnOff, PlayArgs, PlaybackArgs, RunArgs, ScrobbleArgs, ServerArgs};
 use player::{Command as PlayerCommand, Controller, Repeat};
@@ -119,6 +120,7 @@ async fn run(args: RunArgs) -> Result<()> {
         device_id,
         name,
         server_keys: vec![hub::server_key(&args.server.server_url, &args.server.server_user)],
+        eq: Equalizer::default(),
     };
 
     let cache = open_cache(&args.server, &args.playback)?;
@@ -128,6 +130,7 @@ async fn run(args: RunArgs) -> Result<()> {
         cache.clone(),
         args.playback.audio_device,
         volume,
+        config.eq.clone(),
         args.playback.replay_gain,
     );
     if let Some(cache) = cache {
@@ -205,6 +208,7 @@ async fn play(args: PlayArgs) -> Result<()> {
         cache.clone(),
         args.playback.audio_device.clone(),
         volume,
+        Equalizer::default(),
         args.playback.replay_gain,
     );
     commands.send(PlayerCommand::Load {

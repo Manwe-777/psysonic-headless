@@ -16,6 +16,7 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["flac", 
 symphonia-adapter-libopus = "0.3"
 opusic-sys = { version = "0.7", features = ["bundled"] }
 anyhow = "1.0.104"
+biquad = "0.6"
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3.34"

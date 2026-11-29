@@ -7,6 +7,7 @@ src/audio/decode/decoder.rs	psysonic	src-tauri/crates/psysonic-audio/src/decode/
 src/audio/decode/decoder.rs	psysonic	src-tauri/crates/psysonic-audio/src/decode/gapless.rs
 src/audio/decode/probe_gate.rs	psysonic	src-tauri/crates/psysonic-audio/src/decode/source_probe.rs
 src/audio/decode/stream.rs	psysonic	src-tauri/crates/psysonic-audio/src/stream/ranged_http
+src/audio/eq.rs	psysonic	src-tauri/crates/psysonic-audio/src/sources/eq.rs
 src/audio/gain.rs	psysonic	src/features/playback/utils/audio/resolveReplayGainDb.ts
 src/cache/mod.rs	psysonic	src/features/playback/store/hotCacheStore.ts
 src/cache/prefetch.rs	psysonic	src/hotCachePrefetch.ts

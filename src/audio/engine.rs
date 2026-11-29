@@ -13,6 +13,7 @@ use symphonia::core::io::MediaSource;
 
 use super::decode::{Decoder, StreamSource};
 use super::devices::find_device;
+use super::eq::Equalizer;
 
 /// What the engine tells the player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,14 +102,16 @@ struct Inner {
 pub struct Engine {
     device: Option<String>,
     events: UnboundedSender<EngineEvent>,
+    eq: Equalizer,
     inner: Mutex<Inner>,
 }
 
 impl Engine {
-    pub fn new(device: Option<String>, volume: f32, events: UnboundedSender<EngineEvent>) -> Self {
+    pub fn new(device: Option<String>, volume: f32, eq: Equalizer, events: UnboundedSender<EngineEvent>) -> Self {
         Self {
             device,
             events,
+            eq,
             inner: Mutex::new(Inner { output: None, volume }),
         }
     }
@@ -153,7 +156,7 @@ impl Engine {
 
     fn push(&self, output: &Output, track: LoadedTrack) {
         let token = track.token;
-        output.player.append(track.source.amplify(track.gain));
+        output.player.append(self.eq.apply(track.source.amplify(track.gain)));
         let events = self.events.clone();
         let offset = output.offset.clone();
         output.player.append(EmptyCallback::new(Box::new(move || {

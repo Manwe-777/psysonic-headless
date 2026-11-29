@@ -14,12 +14,15 @@
 - **Following upstream:** `upstream/` maps each headless file to the Psysonic, hub client and hub code it follows, with the commit last synced; `scripts/upstream.sh` shows what changed since, and a weekly workflow keeps an `upstream` issue listing it (docs/upstream.md).
 - **Shared queue owner (synced with ImAsra/psysonic feat/hub-poc 5fd1623b and the hub's main 7982557):** queue edits from other devices and the web remote (add in parts, remove, move one, move a block, clear, keep current, drop upcoming; undo/redo only answered) are applied and saved, then announced with `queue-changed`; a takeover starts on the track the hub reported; an idle player follows a cleared shared queue. Checked end to end against a local hub, a fake Subsonic server and a scripted desktop (14 steps).
 
+- **Equalizer from the hub:** Psysonic's 10-band equalizer with pre-gain and presets, off by default, controlled from the hub's Equalizer card; the hub remembers it, so the player gets it back after a restart. Checked against a local hub: switched on and set to a preset from the web page, then restarted the player, which came back with that preset.
+
 ## Known issues
 
 - Not yet tried on a real DAC, or in a handoff with the Psysonic desktop app.
 - Last.fm scrobbling not yet checked against Last.fm itself (needs the app's key); plays not sent yet are lost on a restart.
+- The equalizer is checked in unit tests (a boosted band, pre-gain, off = untouched) but not yet listened to on real playback.
 - A queue edit in the last 10 seconds of a track can't change the next track any more (it is already queued in the engine).
 
 ## Next
 
-- Milestone 6: settings managed from the hub.
+- Milestone 6: the other settings managed from the hub (the equalizer is done).

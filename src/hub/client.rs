@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 use super::library;
 use super::protocol::{self, PROTOCOL};
 use super::queue_edits::{AddMode, Edit, EditReader};
+use crate::audio::Equalizer;
 use crate::player::{Command, Snapshot, Status};
 use crate::subsonic::{Song, Subsonic};
 
@@ -26,6 +27,8 @@ pub struct HubConfig {
     pub name: String,
     /// The "music server + account" hashes (see `server_keys`).
     pub server_keys: Vec<String>,
+    /// The equalizer the hub controls (the hub remembers it and gives it back on connect).
+    pub eq: Equalizer,
 }
 
 /// Messages to the hub.
@@ -160,6 +163,8 @@ async fn session(
                             welcomed = true;
                             reporter = Reporter::default(); // a (re)joined hub has nothing from us yet
                             reporter.report(&status.borrow(), &ctx, true);
+                            // What this player starts with: the hub answers with the EQ it remembers, if another.
+                            let _ = out.send(protocol::eq(&config.eq.settings(), true));
                         } else {
                             ctx.handle(&msg, &status);
                         }
@@ -380,6 +385,17 @@ impl Session {
                 }
             }
             "playItem" => self.play_item(args),
+            "eq" => {
+                let eq = &self.config.eq;
+                eq.set(&protocol::eq_update(&eq.settings(), args));
+                let s = eq.settings();
+                info!(
+                    "equalizer {} ({})",
+                    if s.enabled { "on" } else { "off" },
+                    s.preset.as_deref().unwrap_or("custom")
+                );
+                self.send(protocol::eq(&s, false));
+            }
             other => info!("ignoring the command \"{other}\""),
         }
     }

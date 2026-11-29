@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 use super::queue::{Queue, Repeat};
-use crate::audio::{Engine, EngineEvent, LoadedTrack, replay_gain_factor};
+use crate::audio::{Engine, EngineEvent, Equalizer, LoadedTrack, replay_gain_factor};
 use crate::cache::Cache;
 use crate::config::ReplayGainMode;
 use crate::subsonic::{Song, Subsonic};
@@ -161,6 +161,7 @@ impl Controller {
         cache: Option<Arc<Cache>>,
         audio_device: Option<String>,
         volume: f32,
+        eq: Equalizer,
         replay_gain: ReplayGainMode,
     ) -> (mpsc::UnboundedSender<Command>, watch::Receiver<Status>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -173,7 +174,7 @@ impl Controller {
         let controller = Controller {
             client,
             cache,
-            engine: Arc::new(Engine::new(audio_device, volume, event_tx)),
+            engine: Arc::new(Engine::new(audio_device, volume, eq, event_tx)),
             replay_gain,
             queue: Queue::default(),
             shuffle: false,
