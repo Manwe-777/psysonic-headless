@@ -96,14 +96,16 @@ async fn fetch_plan(cache: &Arc<Cache>, client: &Subsonic, plan: &[Song], status
 async fn fetch(cache: &Arc<Cache>, client: &Subsonic, song: &Song, kind: Kind) -> Result<()> {
     let original = kind == Kind::Original;
     let mut response = client.download(&song.id, original).await?;
-    let Some(len) = response.content_length().filter(|n| *n > 0) else {
-        bail!("the server did not say the size");
-    };
-    if original && song.size.is_some_and(|size| size != len) {
-        bail!(
-            "the server sent {len} bytes, not the original's {} (a transcode?)",
-            song.size.unwrap_or(0)
-        );
+    // A transcode is made as it streams: the server can't say its size.
+    let len = response.content_length().filter(|n| *n > 0);
+    if original {
+        match (len, song.size) {
+            (None, _) => bail!("the server did not say the size"),
+            (Some(len), Some(size)) if len != size => {
+                bail!("the server sent {len} bytes, not the original's {size} (a transcode?)")
+            }
+            _ => {}
+        }
     }
     let content_type = response
         .headers()
@@ -115,7 +117,10 @@ async fn fetch(cache: &Arc<Cache>, client: &Subsonic, song: &Song, kind: Kind) -
     } else {
         container_hint(content_type).map(str::to_string)
     };
-    let mut writer = cache.writer(&song.id, kind, ext.as_deref()).await?;
+    let Some(mut writer) = cache.writer(&song.id, kind, ext.as_deref()).await? else {
+        debug!(song = %song.title, "already being fetched");
+        return Ok(());
+    };
     while let Some(chunk) = response.chunk().await? {
         writer.write(&chunk).await?;
     }

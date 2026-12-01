@@ -166,12 +166,23 @@ impl Cache {
     }
 
     /// Starts writing a cache entry; it only appears once [`Writer::commit`] checks its size.
-    pub async fn writer(self: &Arc<Self>, song_id: &str, kind: Kind, ext: Option<&str>) -> Result<Writer> {
+    /// `None` when another download is already writing it (the player streaming a track while it
+    /// is prefetched): that one keeps it, and two writers never share a file.
+    pub async fn writer(self: &Arc<Self>, song_id: &str, kind: Kind, ext: Option<&str>) -> Result<Option<Writer>> {
         let name = format!("{}{}", self.prefix(song_id, &kind), ext.unwrap_or("bin"));
         let path = self.dir.join(&name);
         let part = self.dir.join(format!("{name}.part"));
-        let file = tokio::fs::File::create(&part).await?;
-        Ok(Writer {
+        let file = match tokio::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .await
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Some(Writer {
             cache: self.clone(),
             song_id: song_id.to_string(),
             kind,
@@ -179,7 +190,7 @@ impl Cache {
             part,
             file: Some(file),
             written: 0,
-        })
+        }))
     }
 
     /// Bytes the cached tracks take.
@@ -258,14 +269,17 @@ impl Writer {
     }
 
     /// Keeps the file if exactly `expected` bytes were written (the size the server announced, and
-    /// for an original also the original file's size); throws it away otherwise.
-    pub async fn commit(mut self, expected: u64) -> Result<PathBuf> {
+    /// for an original also the original file's size); throws it away otherwise. Without a size
+    /// (a transcode streamed as it is made), whatever arrived in full counts.
+    pub async fn commit(mut self, expected: Option<u64>) -> Result<PathBuf> {
         let mut file = self.file.take().context("already committed")?;
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        if self.written != expected || expected == 0 {
-            anyhow::bail!("got {} bytes of {expected}", self.written);
+        match expected {
+            _ if self.written == 0 => anyhow::bail!("nothing arrived"),
+            Some(expected) if self.written != expected => anyhow::bail!("got {} bytes of {expected}", self.written),
+            _ => {}
         }
         tokio::fs::rename(&self.part, &self.path).await?;
         debug!(song = %self.song_id, kind = ?self.kind, bytes = self.written, "cached");
@@ -344,9 +358,9 @@ mod tests {
     }
 
     async fn put(cache: &Arc<Cache>, id: &str, kind: Kind, ext: &str, len: usize) -> PathBuf {
-        let mut w = cache.writer(id, kind, Some(ext)).await.unwrap();
+        let mut w = cache.writer(id, kind, Some(ext)).await.unwrap().unwrap();
         w.write(&vec![7u8; len]).await.unwrap();
-        w.commit(len as u64).await.unwrap()
+        w.commit(Some(len as u64)).await.unwrap()
     }
 
     #[test]
@@ -409,14 +423,43 @@ mod tests {
     #[tokio::test]
     async fn a_short_download_is_thrown_away() {
         let (c, root) = cache(CacheMode::Original, 256, quality(0));
-        let mut w = c.writer("s1", Kind::Original, Some("mp3")).await.unwrap();
+        let mut w = c.writer("s1", Kind::Original, Some("mp3")).await.unwrap().unwrap();
         w.write(&[1, 2, 3]).await.unwrap();
-        assert!(w.commit(10).await.is_err());
+        assert!(w.commit(Some(10)).await.is_err());
         assert!(c.lookup("s1").is_none());
         assert_eq!(std::fs::read_dir(&c.dir).unwrap().count(), 0, "no .part left behind");
         let w = c.writer("s2", Kind::Original, Some("mp3")).await.unwrap();
         drop(w); // a skipped track
         assert_eq!(std::fs::read_dir(&c.dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_track_is_written_by_one_download_at_a_time() {
+        let (c, root) = cache(CacheMode::Original, 256, quality(0));
+        let mut first = c.writer("s1", Kind::Original, Some("mp3")).await.unwrap().unwrap();
+        first.write(&[1, 2, 3]).await.unwrap();
+        // The track prefetched while the player streams it: the second download leaves it alone.
+        assert!(c.writer("s1", Kind::Original, Some("mp3")).await.unwrap().is_none());
+        let path = first.commit(Some(3)).await.unwrap();
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            [1, 2, 3],
+            "not emptied by the second download"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transcode_without_a_size_is_kept_when_it_all_arrived() {
+        let (c, root) = cache(CacheMode::Streamed, 256, quality(320));
+        let mut w = c.writer("s1", Kind::Streamed, Some("ogg")).await.unwrap().unwrap();
+        w.write(&[1, 2, 3]).await.unwrap();
+        w.commit(None).await.unwrap();
+        assert!(c.lookup("s1").is_some());
+        let w = c.writer("s2", Kind::Streamed, Some("ogg")).await.unwrap().unwrap();
+        assert!(w.commit(None).await.is_err(), "nothing arrived");
+        assert!(c.lookup("s2").is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

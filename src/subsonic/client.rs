@@ -297,14 +297,27 @@ impl Subsonic {
             }) as Arc<dyn RangeFetcher>
         });
         let (download, source) = stream(len, ranges);
+        // An original is kept only at its known size; a transcode (no size while it is made) when
+        // it arrives in full.
         let keep = match (keep, len) {
-            (Some((cache, kind)), Some(len)) if kind != Kind::Original || song.size.is_none_or(|s| s == len) => {
-                let ext = if kind == Kind::Original {
-                    song.suffix.clone()
-                } else {
-                    hint.map(str::to_string)
-                };
-                cache.writer(id, kind, ext.as_deref()).await.ok().map(|w| (w, len))
+            (Some((cache, Kind::Original)), Some(len)) if song.size.is_none_or(|s| s == len) => {
+                let ext = song.suffix.clone();
+                cache
+                    .writer(id, Kind::Original, ext.as_deref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|w| (w, Some(len)))
+            }
+            (Some((_, Kind::Original)), _) => None,
+            (Some((cache, kind)), len) => {
+                let ext = hint.map(str::to_string);
+                cache
+                    .writer(id, kind, ext.as_deref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|w| (w, len))
             }
             _ => None,
         };
@@ -356,7 +369,7 @@ impl RangeFetcher for HttpRanges {
 /// Downloads into the stream until the end, an error, or the reader went away.
 /// Downloads into the stream until the end, an error, or the reader went away; with `keep`, also
 /// into the cache (kept only when it all arrived).
-async fn fill(mut response: reqwest::Response, download: Download, mut keep: Option<(Writer, u64)>) {
+async fn fill(mut response: reqwest::Response, download: Download, mut keep: Option<(Writer, Option<u64>)>) {
     loop {
         if download.abandoned() {
             return;
