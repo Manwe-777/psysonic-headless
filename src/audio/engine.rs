@@ -1,9 +1,10 @@
 use std::num::NonZero;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use rodio::cpal::StreamError;
 use rodio::source::EmptyCallback;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,6 +21,9 @@ use super::eq::Equalizer;
 pub enum EngineEvent {
     /// The track appended with this token played to its end.
     Ended { token: u64 },
+    /// The output with this id stopped working (the sound server restarted, the device went away):
+    /// drop it with [`Engine::discard_failed`] and play on through a new one.
+    OutputFailed { output: u64 },
 }
 
 /// A decoded track, ready to play. Decoding happens before the engine is locked.
@@ -84,6 +88,7 @@ impl LoadedTrack {
 }
 
 struct Output {
+    id: u64,
     _sink: MixerDeviceSink,
     player: Player,
     sample_rate: u32,
@@ -93,6 +98,8 @@ struct Output {
 
 struct Inner {
     output: Option<Output>,
+    /// How many outputs were opened: the next one's id.
+    opened: u64,
     volume: f32,
 }
 
@@ -112,11 +119,15 @@ impl Engine {
             device,
             events,
             eq,
-            inner: Mutex::new(Inner { output: None, volume }),
+            inner: Mutex::new(Inner {
+                output: None,
+                opened: 0,
+                volume,
+            }),
         }
     }
 
-    fn open(&self, sample_rate: u32, volume: f32) -> Result<Output> {
+    fn open(&self, id: u64, sample_rate: u32, volume: f32) -> Result<Output> {
         let device = match &self.device {
             Some(name) => find_device(name)?,
             None => {
@@ -127,8 +138,10 @@ impl Engine {
             }
         };
         let rate = NonZero::new(sample_rate).ok_or_else(|| anyhow!("a track without a sample rate"))?;
+        let on_error = self.error_callback(id);
         let mut sink = match DeviceSinkBuilder::from_device(device.clone())?
             .with_sample_rate(rate)
+            .with_error_callback(on_error.clone())
             .open_stream()
         {
             Ok(sink) => sink,
@@ -136,6 +149,7 @@ impl Engine {
                 // The device can't run at this rate: play at its own rate, resampled.
                 warn!("the output device does not take {sample_rate} Hz ({e}); resampling");
                 DeviceSinkBuilder::from_device(device)?
+                    .with_error_callback(on_error)
                     .open_sink_or_fallback()
                     .context("could not open the output device")?
             }
@@ -147,11 +161,50 @@ impl Engine {
         player.set_volume(volume);
         // Keyed by the rate it was opened for, even after a fallback: later tracks at that rate reuse it.
         Ok(Output {
+            id,
             _sink: sink,
             player,
             sample_rate,
             offset: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// What the audio thread calls on a stream error. A broken ALSA stream reports the same error on
+    /// every poll, thousands of times a second, until it is closed: report it once and leave the
+    /// rest to the player. Underruns are not failures: the stream recovers from them by itself.
+    fn error_callback(&self, id: u64) -> impl FnMut(StreamError) + Clone + Send + 'static {
+        let events = self.events.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        move |err| {
+            if matches!(err, StreamError::BufferUnderrun) || failed.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            warn!("the audio output failed: {err}");
+            let _ = events.send(EngineEvent::OutputFailed { output: id });
+        }
+    }
+
+    /// Closes the output with this id, if it is still the open one, and returns where its track was
+    /// and whether it was paused, to play on from there through a new output.
+    pub fn discard_failed(&self, output: u64) -> Option<(Duration, bool)> {
+        let mut inner = self.inner.lock().unwrap();
+        let o = inner.output.take_if(|o| o.id == output)?;
+        let position = o.player.get_pos() + Duration::from_nanos(o.offset.load(Ordering::Relaxed));
+        Some((position, o.player.is_paused()))
+    }
+
+    /// The open output's id and the position in its track, while something should be playing
+    /// (not paused, not run dry): if the position stops moving, the output stalled.
+    pub fn progress(&self) -> Option<(u64, Duration)> {
+        let inner = self.inner.lock().unwrap();
+        let o = inner.output.as_ref()?;
+        if o.player.is_paused() || o.player.empty() {
+            return None;
+        }
+        Some((
+            o.id,
+            o.player.get_pos() + Duration::from_nanos(o.offset.load(Ordering::Relaxed)),
+        ))
     }
 
     fn push(&self, output: &Output, track: LoadedTrack) {
@@ -176,7 +229,8 @@ impl Engine {
             inner.output.as_ref().unwrap().player.clear();
         } else {
             inner.output = None; // close the old device before opening it at the new rate
-            inner.output = Some(self.open(track.sample_rate, inner.volume)?);
+            inner.opened += 1;
+            inner.output = Some(self.open(inner.opened, track.sample_rate, inner.volume)?);
         }
         let output = inner.output.as_ref().unwrap();
         output.offset.store(track.start.as_nanos() as u64, Ordering::Relaxed);

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -104,8 +104,13 @@ pub struct Status {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Purpose {
-    /// Play it now, from this position, and start playing or stay paused.
-    Start { position: Duration, play: bool },
+    /// Play it now, from this position, and start playing or stay paused. `resume` picks up the
+    /// same play after a failed output (not a new play).
+    Start {
+        position: Duration,
+        play: bool,
+        resume: bool,
+    },
     /// Follow the current track.
     Next,
 }
@@ -126,6 +131,27 @@ const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 /// Earlier, it only waits loaded, so queue edits up to then still decide what follows.
 const APPEND_AHEAD: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(500);
+/// A failure this soon after the output was reopened counts as the same trouble: the retries
+/// keep backing off instead of starting over.
+const FAILURE_RESET: Duration = Duration::from_secs(30);
+/// A track playing whose position hasn't moved for this long: the output stalled. Seen when the
+/// sound server restarts under an ALSA stream: the stream waits forever, without an error.
+const STALL: Duration = Duration::from_secs(10);
+
+/// Playback stopped by a failed output, waiting to go on through a new one.
+#[derive(Debug)]
+struct Recovery {
+    position: Duration,
+    /// Play on once the output is back (or stay paused).
+    play: bool,
+    /// When to try the output again; `None` while an attempt runs.
+    retry_at: Option<Instant>,
+}
+
+/// 1, 2, 4 ... 30 seconds between attempts to reopen the output.
+fn reopen_delay(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.min(5)).min(30))
+}
 
 /// Plays the queue through the engine: loads the current track, loads the next one early and hands
 /// it to the engine shortly before the current ends (gapless), and follows commands.
@@ -150,6 +176,14 @@ pub struct Controller {
     error: Option<String>,
     play: u64,
     play_start: Duration,
+    /// Set while the output failed and the current track waits to go on through a new one.
+    recovery: Option<Recovery>,
+    /// Output failures in a row, to space out the attempts to reopen it.
+    failures: u32,
+    /// When the output was last reopened after a failure.
+    recovered_at: Option<Instant>,
+    /// The output and position last seen playing, and since when it stands there.
+    progress: Option<(u64, Duration, Instant)>,
     loaded_tx: mpsc::UnboundedSender<Loaded>,
     status_tx: watch::Sender<Status>,
 }
@@ -187,6 +221,10 @@ impl Controller {
             error: None,
             play: 0,
             play_start: Duration::ZERO,
+            recovery: None,
+            failures: 0,
+            recovered_at: None,
+            progress: None,
             loaded_tx,
             status_tx,
         };
@@ -207,9 +245,16 @@ impl Controller {
                     Some(command) => self.handle(command),
                     None => break, // everyone hung up
                 },
-                Some(EngineEvent::Ended { token }) = events.recv() => self.track_ended(token),
+                Some(event) = events.recv() => match event {
+                    EngineEvent::Ended { token } => self.track_ended(token),
+                    EngineEvent::OutputFailed { output } => self.output_failed(output),
+                },
                 Some(done) = loaded.recv() => self.track_loaded(done),
-                _ = tick.tick() => self.append_when_due(),
+                _ = tick.tick() => {
+                    self.append_when_due();
+                    self.watch_output();
+                    self.retry_output();
+                }
             }
             self.publish();
         }
@@ -228,9 +273,15 @@ impl Controller {
                 self.start_at(self.queue.index(), position, play);
             }
             Command::Play => self.resume(),
-            Command::Pause => self.engine.pause(),
+            Command::Pause => self.pause(),
             Command::Toggle => {
-                if self.engine.is_paused() || self.current.is_none() {
+                if let Some(r) = &self.recovery {
+                    if r.play {
+                        self.pause();
+                    } else {
+                        self.resume();
+                    }
+                } else if self.engine.is_paused() || self.current.is_none() {
                     self.resume();
                 } else {
                     self.engine.pause();
@@ -241,7 +292,7 @@ impl Controller {
                 None => self.stop(),
             },
             Command::Previous => {
-                if self.engine.position() > RESTART_THRESHOLD {
+                if self.position() > RESTART_THRESHOLD {
                     self.seek(Duration::ZERO);
                 } else {
                     self.start_at(self.queue.previous_index(), Duration::ZERO, true);
@@ -345,18 +396,30 @@ impl Controller {
                 }
             }
             Command::Yield(reply) => {
-                self.engine.pause();
+                self.pause();
                 let _ = reply.send(Snapshot {
                     songs: Arc::new(self.queue.songs().to_vec()),
                     current: self.queue.current().cloned(),
-                    position: self.engine.position(),
+                    position: self.position(),
                 });
             }
         }
     }
 
+    fn pause(&mut self) {
+        match &mut self.recovery {
+            Some(r) => r.play = false,
+            None => self.engine.pause(),
+        }
+    }
+
     fn resume(&mut self) {
-        if self.current.is_some() {
+        if let Some(r) = &mut self.recovery {
+            r.play = true;
+            if r.retry_at.is_some() {
+                r.retry_at = Some(Instant::now()); // asked to play: try the output now
+            }
+        } else if self.current.is_some() {
             self.engine.resume();
         } else if self.queue.current().is_some() {
             self.start_at(self.queue.index(), Duration::ZERO, true);
@@ -364,7 +427,9 @@ impl Controller {
     }
 
     fn seek(&mut self, to: Duration) {
-        if let Err(e) = self.engine.seek(to) {
+        if let Some(r) = &mut self.recovery {
+            r.position = to;
+        } else if let Err(e) = self.engine.seek(to) {
             warn!("{e}");
         }
     }
@@ -374,7 +439,90 @@ impl Controller {
         self.queue.clear();
     }
 
+    /// The position in the current track, also while the output is being reopened.
+    fn position(&self) -> Duration {
+        match &self.recovery {
+            Some(r) => r.position,
+            None => self.engine.position(),
+        }
+    }
+
+    /// The output stopped working: close it and play on from the same point through a new one,
+    /// after a short wait (the sound server may be restarting, after a suspend for example).
+    fn output_failed(&mut self, output: u64) {
+        let Some((position, paused)) = self.engine.discard_failed(output) else {
+            return; // already replaced
+        };
+        if self.current.is_none() {
+            return; // nothing played: the next track opens a new output anyway
+        }
+        let again = self.recovered_at.is_some_and(|t| t.elapsed() < FAILURE_RESET);
+        self.failures = if again { self.failures + 1 } else { 0 };
+        let delay = reopen_delay(self.failures);
+        warn!("reopening the audio output in {} s", delay.as_secs());
+        self.stop();
+        self.error = Some("the audio output failed; reopening it".into());
+        self.recovery = Some(Recovery {
+            position,
+            play: !paused,
+            retry_at: Some(Instant::now() + delay),
+        });
+    }
+
+    /// Notices an output that stopped playing without reporting an error.
+    fn watch_output(&mut self) {
+        let Some((output, position)) = self.engine.progress().filter(|_| self.current.is_some()) else {
+            self.progress = None;
+            return;
+        };
+        match self.progress {
+            Some((o, p, since)) if o == output && p == position => {
+                if since.elapsed() >= STALL {
+                    warn!("the audio output stopped playing");
+                    self.progress = None;
+                    self.output_failed(output);
+                }
+            }
+            _ => self.progress = Some((output, position, Instant::now())),
+        }
+    }
+
+    /// Reloads the current track at the point the output failed, once its retry is due.
+    fn retry_output(&mut self) {
+        let Some(r) = &mut self.recovery else {
+            return;
+        };
+        if r.retry_at.is_none_or(|at| at > Instant::now()) {
+            return;
+        }
+        r.retry_at = None;
+        let purpose = Purpose::Start {
+            position: r.position,
+            play: r.play,
+            resume: true,
+        };
+        if self.queue.current().is_none() {
+            self.recovery = None;
+            return;
+        }
+        self.load(self.queue.index(), purpose);
+    }
+
+    /// An attempt to reopen the output failed: try again later.
+    fn retry_later(&mut self, e: &anyhow::Error) {
+        self.failures += 1;
+        let delay = reopen_delay(self.failures);
+        warn!(
+            "could not reopen the audio output, trying again in {} s: {e:#}",
+            delay.as_secs()
+        );
+        if let Some(r) = &mut self.recovery {
+            r.retry_at = Some(Instant::now() + delay);
+        }
+    }
+
     fn stop(&mut self) {
+        self.recovery = None;
         self.generation += 1;
         self.engine.stop();
         self.current = None;
@@ -400,10 +548,21 @@ impl Controller {
                 generation: self.generation,
                 index,
                 song_id: id,
-                purpose: Purpose::Start { position, play },
+                purpose: Purpose::Start {
+                    position,
+                    play,
+                    resume: false,
+                },
                 result: Ok(track),
             }),
-            None => self.load(index, Purpose::Start { position, play }),
+            None => self.load(
+                index,
+                Purpose::Start {
+                    position,
+                    play,
+                    resume: false,
+                },
+            ),
         }
     }
 
@@ -498,8 +657,13 @@ impl Controller {
         if done.purpose == Purpose::Next {
             self.preloading = false;
         }
+        let resume = matches!(done.purpose, Purpose::Start { resume: true, .. });
+        if resume && self.recovery.is_none() {
+            return; // playback moved on while the output was down
+        }
         let track = match done.result {
             Ok(track) => track,
+            Err(e) if resume => return self.retry_later(&e),
             Err(e) => {
                 let title = self.queue.get(done.index).map(|s| s.title.clone()).unwrap_or_default();
                 error!("could not play \"{title}\": {e:#}");
@@ -508,9 +672,17 @@ impl Controller {
             }
         };
         match done.purpose {
-            Purpose::Start { position, play } => {
+            Purpose::Start { position, play, .. } => {
+                // Paused or played meanwhile while the output was down: that decides now.
+                let play = match &self.recovery {
+                    Some(r) if resume => r.play,
+                    _ => play,
+                };
                 let token = track.token;
                 if let Err(e) = self.engine.play_now(track) {
+                    if resume {
+                        return self.retry_later(&e);
+                    }
                     error!("{e:#}");
                     self.error = Some(format!("{e:#}"));
                     return;
@@ -521,8 +693,15 @@ impl Controller {
                 }
                 self.error = None;
                 self.current = Some(token);
-                info!(ms = done.started.elapsed().as_millis() as u64, "started");
-                self.announce();
+                if resume {
+                    // The same play goes on: no new play for scrobbling.
+                    self.recovery = None;
+                    self.recovered_at = Some(Instant::now());
+                    info!("the audio output is back");
+                } else {
+                    info!(ms = done.started.elapsed().as_millis() as u64, "started");
+                    self.announce();
+                }
                 self.preload_after(done.index);
             }
             Purpose::Next => {
@@ -611,11 +790,14 @@ impl Controller {
             self.status_tx.borrow().queue.clone()
         };
         self.status_tx.send_replace(Status {
-            song: self.current.and(self.queue.current().cloned()),
+            // Still the same song while the output is reopened, so the play isn't lost (or counted twice).
+            song: (self.current.is_some() || self.recovery.is_some())
+                .then(|| self.queue.current().cloned())
+                .flatten(),
             index: self.queue.index(),
             queue,
             playing: self.current.is_some() && !self.engine.is_paused(),
-            position: self.engine.position(),
+            position: self.position(),
             volume: self.engine.volume(),
             repeat: self.queue.repeat,
             shuffle: self.shuffle,

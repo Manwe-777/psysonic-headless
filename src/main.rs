@@ -23,8 +23,16 @@ use config::{Cli, Command, LastfmLoginArgs, OnOff, PlayArgs, PlaybackArgs, RunAr
 use player::{Command as PlayerCommand, Controller, Repeat};
 use subsonic::{Quality, Subsonic};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(start());
+    // Don't wait on work that is stuck (a download or a decode that never ends): when asked to
+    // stop, stop, instead of hanging until systemd kills the service.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
+}
+
+async fn start() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with_target(false)
