@@ -15,6 +15,7 @@
 - **Shared queue owner (synced with ImAsra/psysonic feat/hub-poc 5fd1623b and the hub's main 7982557):** queue edits from other devices and the web remote (add in parts, remove, move one, move a block, clear, keep current, drop upcoming; undo/redo only answered) are applied and saved, then announced with `queue-changed`; a takeover starts on the track the hub reported; an idle player follows a cleared shared queue. Checked end to end against a local hub, a fake Subsonic server and a scripted desktop (14 steps).
 
 - **Equalizer from the hub:** Psysonic's 10-band equalizer with pre-gain and presets, off by default, controlled from the hub's Equalizer card; the hub remembers it, so the player gets it back after a restart. Checked against a local hub: switched on and set to a preset from the web page, then restarted the player, which came back with that preset.
+- **Salted server keys:** the server key is PBKDF2-HMAC-SHA256 salted with the hub token, as the hub (Psysonic/psysonic-hub #45) and Psysonic main now compute it; checked against the hub's test vector.
 
 ## Known issues
 
@@ -25,4 +26,5 @@
 
 ## Next
 
+- Port the hub's newer device features where they fit a headless player: grouped playback (`groupCapable`, `group-output`, `group-promote`, `group-stop`).
 - Milestone 6: the other settings managed from the hub (the equalizer is done).
