@@ -35,6 +35,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
 libc = "0.2.191"
 rpassword = "7.5.5"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
 
 [profile.release]
 strip = true

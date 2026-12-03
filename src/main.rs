@@ -122,12 +122,18 @@ async fn run(args: RunArgs) -> Result<()> {
         let key = hub::address_hash(&host, &name); // any stable hash of host + name will do
         format!("headless-{}", &key[..12])
     });
+    let token = args.hub.token()?;
+    let server_keys = vec![hub::server_key(
+        &args.server.server_url,
+        &args.server.server_user,
+        &token,
+    )];
     let config = hub::HubConfig {
         url: args.hub.hub_url.clone(),
-        token: args.hub.token()?,
+        token,
         device_id,
         name,
-        server_keys: vec![hub::server_key(&args.server.server_url, &args.server.server_user)],
+        server_keys,
         eq: Equalizer::default(),
     };
 
