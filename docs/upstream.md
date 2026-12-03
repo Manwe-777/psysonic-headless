@@ -4,8 +4,8 @@ psysonic-headless reimplements parts of the Psysonic desktop (Rust and TypeScrip
 
 - `upstream/sources.tsv`: each upstream (name, git URL, branch) and the commit it was last synced with.
   - `psysonic`: Psysonic/psysonic `main`, for decoding, streaming, ReplayGain, the track cache, the Subsonic client and scrobbling.
-  - `hub-client`: ImAsra/psysonic `feat/hub-poc`, for the desktop's hub client until it reaches Psysonic `main`.
-  - `hub`: ImAsra/psysonic-hub `main`, for the hub protocol.
+  - `hub-client`: Psysonic `main` (src/features/hub), for the desktop's hub client.
+  - `hub`: Psysonic/psysonic-hub `main`, for the hub protocol.
 - `upstream/files.tsv`: which headless file follows which upstream file or folder.
 
 ## Commands

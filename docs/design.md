@@ -2,7 +2,7 @@
 
 ## Goal
 
-A headless music player for Linux boxes without a screen (a Raspberry Pi 4 or 5 with a DAC hat in a living room). It plays from a Navidrome / Subsonic server and is controlled entirely through a [Psysonic Hub](https://github.com/ImAsra/psysonic-hub): the hub's web remote, the Psysonic desktop app and anything else that speaks the hub protocol see it as one more player.
+A headless music player for Linux boxes without a screen (a Raspberry Pi 4 or 5 with a DAC hat in a living room). It plays from a Navidrome / Subsonic server and is controlled entirely through a [Psysonic Hub](https://github.com/Psysonic/psysonic-hub): the hub's web remote, the Psysonic desktop app and anything else that speaks the hub protocol see it as one more player.
 
 It is a separate project derived from [Psysonic](https://github.com/Psysonic/psysonic), under the same licence (GPL-3.0-or-later), and follows its ideals: faithful, high-fidelity playback; open source; the desktop app stays the primary client. If the Psysonic project wants to adopt it under its organisation, it can.
 
